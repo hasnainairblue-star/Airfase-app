@@ -13,32 +13,38 @@ if flown_file and airfase_file:
     flown = pd.read_excel(flown_file)
     air = pd.read_excel(airfase_file)
 
-    # --- Columns saaf karo ---
     flown.columns = [str(c).strip() for c in flown.columns]
     air.columns = [str(c).strip() for c in air.columns]
 
-    # Flown: Date, Flt #, A/C
+    # --- Flown tayyari ---
     flown['Flt No.'] = flown['Flt #'].astype(str).str.extract(r'(\d+)')[0].astype(int)
     flown['Date'] = pd.to_datetime(flown['Date'])
-    # UTC offset: Pakistan 5, JED/MED/RUH/DMM/BAH/DOH/KWI 3, DXB/SHJ/AUH/MCT/GYD 4, SOF 2, baaki 5
+
     off_map = {'JED':3,'MED':3,'RUH':3,'DMM':3,'BAH':3,'DOH':3,'KWI':3,'DXB':4,'SHJ':4,'AUH':4,'MCT':4,'GYD':4,'SOF':2}
     flown['off'] = flown['Dep'].map(off_map).fillna(5)
+
     def to_td(v):
-        try: return pd.to_timedelta(str(v))
-        except: return pd.Timedelta(0)
-    flown['Dep UTC'] = flown['Date'] + flown['Est/Act'].apply(to_td) + np.where(flown['Status'].astype(str).str.contains(r'\+1'), pd.Timedelta(days=1), pd.Timedelta(0)) - pd.to_timedelta(flown['off'], unit='h')
-    flown['Date key'] = flown['Date'] + np.where(flown['Status'].astype(str).str.contains(r'\+1'), pd.Timedelta(days=1), pd.Timedelta(0))
+        try:
+            return pd.to_timedelta(str(v))
+        except:
+            return pd.Timedelta(0)
+
+    # FIXED: np.where ki jagah pd.to_timedelta - isi se .dt error aa raha tha
+    flown['plus1'] = flown['Status'].astype(str).str.contains(r'\+1').astype(int)
+    flown['plus1_td'] = pd.to_timedelta(flown['plus1'], unit='D')
+
+    flown['Dep UTC'] = flown['Date'] + flown['Est/Act'].apply(to_td) + flown['plus1_td'] - pd.to_timedelta(flown['off'], unit='h')
+    flown['Dep UTC'] = pd.to_datetime(flown['Dep UTC'])
+    flown['Date key'] = pd.to_datetime(flown['Date'] + flown['plus1_td'])
     flown['Match key'] = flown['Flt No.'].astype(str) + "|" + flown['A/C'].astype(str).str.strip() + "|" + flown['Date key'].dt.strftime('%Y%m%d')
 
-    # Airfase: Dep. Date UTC text -> Pakistan date +5h
+    # --- Airfase tayyari ---
     air['Dep UTC'] = pd.to_datetime(air['Dep. Date'], errors='coerce', utc=True).dt.tz_convert(None)
-    air['Pak date'] = (air['Dep UTC'] + pd.Timedelta(hours=5)).dt.normalize()
-    air['Match key'] = air['Flight Num.'].astype(str).str.extract(r'(\d+)')[0] + "|" + air['Aircraft'].astype(str).str.strip() + "|" + air['Pak date'].dt.strftime('%Y%m%d')
+    air['Pak date'] = pd.to_datetime((air['Dep UTC'] + pd.Timedelta(hours=5)).dt.normalize())
     air['Flt No.'] = air['Flight Num.'].astype(str).str.extract(r'(\d+)')[0].astype(int)
+    air['Match key'] = air['Flt No.'].astype(str) + "|" + air['Aircraft'].astype(str).str.strip() + "|" + air['Pak date'].dt.strftime('%Y%m%d')
 
-    # --- Data Corrections - jo Excel me hain ---
-    # AP-BMO 270 -> 870, AP-BMM 170 -> 171, AP-BNU 217 -> 216, AP-EDA 811 -> 810
-    # Ye Airfase me hi theek karte hain
+    # --- Data Corrections - Excel wali ---
     corr = {('AP-BMO',270):870, ('AP-BMM',170):171, ('AP-BNU',217):216, ('AP-EDA',811):810}
     def fix_air(row):
         k = (row['Aircraft'], row['Flt No.'])
@@ -53,9 +59,8 @@ if flown_file and airfase_file:
     def is_uploaded(r):
         if r['Match key'] in air_keys:
             return "Uploaded"
-        # +/- 6 hours check
         cand = air[(air['Flt No.']==r['Flt No.']) & (air['Aircraft']==r['A/C'])]
-        if len(cand)>0:
+        if len(cand) > 0:
             diff = (cand['Dep UTC'] - r['Dep UTC']).abs()
             if (diff <= pd.Timedelta(hours=6)).any():
                 return "Uploaded"
@@ -68,8 +73,10 @@ if flown_file and airfase_file:
     last = flown.loc[idx, ['Day key','Dep','Arr']].copy()
     base = {'ISB','LHE','KHI','MUX'}
     def di_row(r):
-        if r['Arr'] in base: return r['Arr']
-        if r['Dep'] in base: return r['Dep']
+        if r['Arr'] in base:
+            return r['Arr']
+        if r['Dep'] in base:
+            return r['Dep']
         return 'Other'
     last['DI'] = last.apply(di_row, axis=1)
     mp = dict(zip(last['Day key'], last['DI']))
@@ -77,7 +84,7 @@ if flown_file and airfase_file:
     name_map = {'ISB':'Islamabad','LHE':'Lahore','KHI':'Karachi','MUX':'Multan'}
     flown['DI Station'] = flown['DI Station'].map(name_map).fillna(flown['DI Station'])
 
-    # --- Period select - Excel jaisa ---
+    # --- Period select ---
     st.markdown("---")
     c1, c2 = st.columns(2)
     from_d = c1.date_input("Period From", value=flown['Date'].min().date())
@@ -86,22 +93,27 @@ if flown_file and airfase_file:
     prev_len = (pd.to_datetime(to_d) - pd.to_datetime(from_d)).days + 1
     prev = flown[(flown['Date'] >= pd.to_datetime(from_d) - pd.Timedelta(days=prev_len)) & (flown['Date'] < pd.to_datetime(from_d))]
 
-    # --- KPI Cards - Excel Dashboard jaisi ---
-    total = len(sel); miss = (sel['Status (final)']=='MISSING').sum(); up = total - miss
+    # --- KPI Cards ---
+    total = len(sel)
+    miss = (sel['Status (final)']=='MISSING').sum()
+    up = total - miss
     rate = (miss/total*100) if total else 0
-    p_total = len(prev); p_miss = (prev['Status (final)']=='MISSING').sum(); p_rate = (p_miss/p_total*100) if p_total else 0
+    p_total = len(prev)
+    p_miss = (prev['Status (final)']=='MISSING').sum()
+    p_rate = (p_miss/p_total*100) if p_total else 0
+
     k1,k2,k3,k4 = st.columns(4)
     k1.metric("Flights flown", total, f"{total-p_total:+} vs previous")
     k2.metric("Uploaded to Airfase", up)
     k3.metric("MISSING (not uploaded)", miss, f"{miss-p_miss:+} vs previous")
     k4.metric("Missing rate %", f"{rate:.1f}%", f"{rate-p_rate:+.1f} pp vs previous")
 
-    # Most affected
-    if miss>0:
+    if miss > 0:
         di_c = sel[sel['Status (final)']=='MISSING']['DI Station'].value_counts()
         ac_c = sel[sel['Status (final)']=='MISSING']['A/C'].value_counts()
         st.info(f"▶ Most affected DI station: {di_c.index[0]} – {di_c.iloc[0]} missing flights ({di_c.iloc[0]/miss*100:.0f}% of total)")
-        st.info(f"▶ Most affected aircraft: {ac_c.index[0]} – {ac_c.iloc[0]} missing flights  |  next: {', '.join([f'{k} ({v})' for k,v in ac_c.iloc[1:3].items()])}")
+        nxt = ', '.join([f"{k} ({v})" for k,v in ac_c.iloc[1:3].items()])
+        st.info(f"▶ Most affected aircraft: {ac_c.index[0]} – {ac_c.iloc[0]} missing flights  |  next: {nxt}")
 
     # --- Graphs ---
     st.markdown("---")
