@@ -29,7 +29,7 @@ if flown_file and airfase_file:
         except:
             return pd.Timedelta(0)
 
-    # FIXED: np.where ki jagah pd.to_timedelta - isi se .dt error aa raha tha
+    # FIXED 1: np.where ki jagah pd.to_timedelta - isi se .dt error aa raha tha
     flown['plus1'] = flown['Status'].astype(str).str.contains(r'\+1').astype(int)
     flown['plus1_td'] = pd.to_timedelta(flown['plus1'], unit='D')
 
@@ -44,15 +44,14 @@ if flown_file and airfase_file:
     air['Flt No.'] = air['Flight Num.'].astype(str).str.extract(r'(\d+)')[0].astype(int)
     air['Match key'] = air['Flt No.'].astype(str) + "|" + air['Aircraft'].astype(str).str.strip() + "|" + air['Pak date'].dt.strftime('%Y%m%d')
 
-    # --- Data Corrections - Excel wali ---
+    # --- Data Corrections - Excel wali - FIXED 2: NaT wala error ---
+    # Khaali rows pehle nikal do, taake strftime par error na aaye
+    air = air.dropna(subset=['Dep UTC', 'Pak date', 'Flt No.']).copy()
     corr = {('AP-BMO',270):870, ('AP-BMM',170):171, ('AP-BNU',217):216, ('AP-EDA',811):810}
-    def fix_air(row):
-        k = (row['Aircraft'], row['Flt No.'])
-        if k in corr:
-            row['Flt No.'] = corr[k]
-            row['Match key'] = str(corr[k]) + "|" + row['Aircraft'] + "|" + row['Pak date'].strftime('%Y%m%d')
-        return row
-    air = air.apply(fix_air, axis=1)
+    for (ac, old), new in corr.items():
+        m = (air['Aircraft'] == ac) & (air['Flt No.'] == old)
+        air.loc[m, 'Flt No.'] = new
+        air.loc[m, 'Match key'] = str(new) + "|" + ac + "|" + air.loc[m, 'Pak date'].dt.strftime('%Y%m%d')
 
     # --- Matching: Exact key + +/- 6 hours ---
     air_keys = set(air['Match key'])
