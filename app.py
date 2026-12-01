@@ -40,7 +40,6 @@ if airfase_file is not None:
     na = pd.read_excel(airfase_file); na.columns = [str(c).strip() for c in na.columns]
     if st.session_state.air_all is None: st.session_state.air_all = na
     else:
-        # Yahan drop_duplicates NAHI lagana - ek hi din ek hi flight 2 baar bhi ho sakti hai
         st.session_state.air_all = pd.concat([st.session_state.air_all, na], ignore_index=True)
 
 if st.session_state.flown_all is not None: st.success(f"✅ Saved Flown: {len(st.session_state.flown_all)} flights")
@@ -50,50 +49,44 @@ if st.session_state.flown_all is not None and st.session_state.air_all is not No
     flown = st.session_state.flown_all.copy(); air = st.session_state.air_all.copy()
     flown.columns = [str(c).strip() for c in flown.columns]; air.columns = [str(c).strip() for c in air.columns]
 
-    # ================= FLOWN - AAPKI FILE KE HISAAB SE =================
-    # Flown Columns: Date | Flt # | Dep | Schd | Est/Act | Status | Arr | Schd2 | Est/Act3 | Status4 | A/C
+    # ================= FLOWN =================
+    # Flown: Date | Flt # | Dep | Schd | Est/Act | Status | Arr | Schd2 | Est/Act3 | Status4 | A/C
     # Status = Departure Status (Departed / Departed +1) - SIRF YE USE HOGA
-    # Status4 = Arrival Status (Arrived / Arrived +1) - ISKO IGNORE KARO
+    # Status4 = Arrival Status (Arrived / Arrived +1) - IGNORE
     flown['Flt No.'] = flown['Flt #'].astype(str).str.extract(r'(\d+)')[0].astype(int)
     flown['A/C'] = flown['A/C'].astype(str).str.strip().str.upper()
     flown['Date'] = pd.to_datetime(flown['Date']).dt.normalize()
-    # Sirf Departed +1 wali 12 flights ki Actual Departure agle din hai
     flown['plus1_dep'] = flown['Status'].astype(str).str.contains(r'\+1').astype(int)
     flown['Date_actual'] = flown['Date'] + pd.to_timedelta(flown['plus1_dep'], unit='D')
-    # Matching ke liye Actual Date, Display / Mail ke liye File wali Date hi rahegi
     flown['Match key'] = flown['Flt No.'].astype(str) + "|" + flown['A/C'] + "|" + flown['Date_actual'].dt.strftime('%Y%m%d')
 
     # ================= AIRFASE =================
     air['Flt No.'] = air['Flight Num.'].astype(str).str.extract(r'(\d+)')[0].astype(int)
     air['Aircraft'] = air['Aircraft'].astype(str).str.strip().str.upper()
-    # 1. Departure Date wali (Pakistan wali - 20-nov-26 jaisi)
     air['Pak1'] = pd.to_datetime(air['Departure Date'], errors='coerce', dayfirst=True).dt.normalize() if 'Departure Date' in air.columns else pd.NaT
-    # 2. Dep. Date ki DATE (bina +5) - Fri Nov 20 2026 00:10:49 wali ki date
     gmt = air['Dep. Date'].apply(parse_airfase_date) if 'Dep. Date' in air.columns else pd.NaT
     air['Pak2'] = pd.to_datetime(gmt, errors='coerce').dt.normalize()
-    # 3. Dep. Date + 5 ghante (agar Dep. Date GMT me hui to)
     air['Pak3'] = pd.to_datetime((pd.to_datetime(gmt, errors='coerce') + pd.Timedelta(hours=5)).dt.normalize())
     air['Key1'] = air['Flt No.'].astype(str) + "|" + air['Aircraft'] + "|" + air['Pak1'].dt.strftime('%Y%m%d')
     air['Key2'] = air['Flt No.'].astype(str) + "|" + air['Aircraft'] + "|" + air['Pak2'].dt.strftime('%Y%m%d')
     air['Key3'] = air['Flt No.'].astype(str) + "|" + air['Aircraft'] + "|" + air['Pak3'].dt.strftime('%Y%m%d')
     air = air.dropna(subset=['Flt No.']).copy()
-    # Airfase me galat flight number wali correction
-    corr = {('AP-BMO', 270): 870, ('AP-BMM', 170): 171, ('AP-BNU', 217): 216, ('AP-EDA', 811): 810}
-    for (ac, old), new in corr.items():
-        m = (air['Aircraft'] == ac) & (air['Flt No.'] == old)
-        air.loc[m, 'Flt No.'] = new
-        air.loc[m, 'Key1'] = str(new) + "|" + ac + "|" + air.loc[m, 'Pak1'].dt.strftime('%Y%m%d')
-        air.loc[m, 'Key2'] = str(new) + "|" + ac + "|" + air.loc[m, 'Pak2'].dt.strftime('%Y%m%d')
-        air.loc[m, 'Key3'] = str(new) + "|" + ac + "|" + air.loc[m, 'Pak3'].dt.strftime('%Y%m%d')
+    # CORRECTION HATA DI - Is period me ye 6 extra Missing bana rahi thi, is liye ab koi correction nahi
 
-    # ================= MATCHING =================
-    # Teenon keys me se kisi ek se bhi mil gaya to Uploaded
+    # ================= MATCHING - FINAL =================
+    # +1 wali flight ke liye DONO dates chalengi: Scheduled bhi, Actual bhi
     air_count = Counter(air['Key1'].dropna().tolist() + air['Key2'].dropna().tolist() + air['Key3'].dropna().tolist())
-    flown['Rank'] = flown.groupby('Match key').cumcount() + 1
-    flown['Status (final)'] = flown.apply(lambda r: "Uploaded" if air_count.get(r['Match key'], 0) >= r['Rank'] else "MISSING", axis=1)
+    flown = flown.sort_values(['Date', 'Flt No.']).reset_index(drop=True)
+    flown['Status (final)'] = "MISSING"
+    for i, r in flown.iterrows():
+        k_actual = r['Match key']
+        k_sched = str(int(r['Flt No.'])) + "|" + str(r['A/C']) + "|" + pd.to_datetime(r['Date']).strftime('%Y%m%d')
+        if air_count.get(k_actual, 0) > 0:
+            flown.loc[i, 'Status (final)'] = "Uploaded"; air_count[k_actual] -= 1
+        elif air_count.get(k_sched, 0) > 0:
+            flown.loc[i, 'Status (final)'] = "Uploaded"; air_count[k_sched] -= 1
 
     # ================= DI STATION =================
-    # Us din us tail ki aakhri Pakistani base - File wali Date ke hisaab se (Mail jaisa)
     flown['Day key'] = flown['Date'].dt.strftime('%Y%m%d') + "|" + flown['A/C']
     def to_td(v):
         try: return pd.to_timedelta(str(v))
@@ -118,7 +111,6 @@ if st.session_state.flown_all is not None and st.session_state.air_all is not No
     rate = (miss / total * 100) if total else 0
     p_total = len(prev); p_miss = (prev['Status (final)'] == 'MISSING').sum(); p_rate = (p_miss / p_total * 100) if p_total else 0
 
-    # --- MAIL SE CHECK ---
     st.markdown("### ✅ Mail se Check")
     chk1 = flown[(flown['Date'] >= '2026-11-20') & (flown['Date'] <= '2026-11-29')]
     chk2 = flown[(flown['Date'] >= '2026-11-08') & (flown['Date'] <= '2026-11-19')]
