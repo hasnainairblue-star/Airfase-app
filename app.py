@@ -1,284 +1,361 @@
+# app.py - NO matplotlib, NO .style - sirf streamlit + pandas
 import streamlit as st
 import pandas as pd
 import numpy as np
 import re
-from collections import Counter
+from datetime import date
 
-st.set_page_config(page_title="Airfase Missing Data Tracker", layout="wide")
-st.title("Airfase Missing Data Tracker")
-st.caption("PDF wala Dashboard - 4 Cards + 8 Graphs | 20-29 Nov = 44 / 306 | NO matplotlib - plt error fix")
+st.set_page_config(page_title="AIRFASE Tracker", layout="wide")
+st.title("✈️ AIRFASE - Missing Flight Tracker")
 
-if 'flown_all' not in st.session_state: st.session_state.flown_all = None
-if 'air_all' not in st.session_state: st.session_state.air_all = None
-if 'di_override' not in st.session_state: st.session_state.di_override = {}
-if 'periods' not in st.session_state:
-    st.session_state.periods = [
-        {'Name': '8-19 Nov 2026', 'From': '2026-11-08', 'To': '2026-11-19', 'Reported': 66},
-        {'Name': '20-29 Nov 2026', 'From': '2026-11-20', 'To': '2026-11-29', 'Reported': 44},
-    ]
+# ---------- SESSION ----------
+for k, v in {
+    "flown_all": pd.DataFrame(),
+    "air_all": pd.DataFrame(),
+    "periods": [],
+    "di_override": {},
+    "status_override": {},
+}.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
-def parse_airfase_date(v):
-    if pd.isna(v): return pd.NaT
-    if isinstance(v, (pd.Timestamp, np.datetime64)): return pd.to_datetime(v)
-    if isinstance(v, (int, float)): return pd.to_datetime(v, errors='coerce')
-    s = str(v).strip()
-    m = re.search(r'(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{4}\s+\d{2}:\d{2}:\d{2})', s)
-    if m: return pd.to_datetime(m.group(1), format='%a %b %d %Y %H:%M:%S', errors='coerce')
-    return pd.to_datetime(re.sub(r'GMT.*$', '', s).strip(), errors='coerce')
+# ---------- HELPERS ----------
+def clean_col(c):
+    return re.sub(r'[^a-z0-9]', '', str(c).lower())
 
-# --- UPLOAD ---
-st.info("Dono files dalo - Nayi file purani se jud jayegi, duplicate khud nikal jayega.")
-c1, c2 = st.columns(2)
-flown_file = c1.file_uploader("1. Flown file", type=["xlsx"], key="f_new")
-airfase_file = c2.file_uploader("2. Airfase file", type=["xlsx"], key="a_new")
-if st.button("Saara Data Clear Karo"):
-    st.session_state.flown_all = None; st.session_state.air_all = None; st.session_state.di_override = {}; st.rerun()
-if flown_file is not None:
-    nf = pd.read_excel(flown_file); nf.columns = [str(c).strip() for c in nf.columns]
-    if st.session_state.flown_all is None: st.session_state.flown_all = nf
+def find_col(df, keys):
+    m = {clean_col(c): c for c in df.columns}
+    for k in keys:
+        if k in m:
+            return m[k]
+    for c in df.columns:
+        cc = clean_col(c)
+        for k in keys:
+            if k in cc:
+                return c
+    return None
+
+def norm_date(s):
+    return pd.to_datetime(s, errors='coerce', dayfirst=True).dt.normalize()
+
+def norm_tail(s):
+    return s.astype(str).str.upper().str.strip().str.replace(r'[^A-Z0-9]', '', regex=True)
+
+def norm_flight(s):
+    return s.astype(str).str.upper().str.strip().str.replace(r'[^A-Z0-9]', '', regex=True)
+
+STATIONS = ["Karachi", "Lahore", "Islamabad", "Multan", "Quetta"]
+def station_of(text):
+    t = str(text).upper()
+    if "KARACHI" in t or "KHI" in t: return "Karachi"
+    if "LAHORE" in t or "LHE" in t: return "Lahore"
+    if "ISLAMABAD" in t or "ISB" in t: return "Islamabad"
+    if "MULTAN" in t or "MUX" in t: return "Multan"
+    if "QUETTA" in t or "UET" in t: return "Quetta"
+    return "Other"
+
+def calc_di(row):
+    # Auto DI: Flown file ke Remarks / Status / Delay Reason se station nikalta hai
+    txt = f"{row.get('Remarks','')} {row.get('Status','')} {row.get('DelayReason','')} {row.get('Delay_Code','')}"
+    return station_of(txt)
+
+def get_flown():
+    df = st.session_state.flown_all.copy()
+    if df.empty: return df
+    # DI Override apply
+    def apply_di(r):
+        key = f"{r.get('Date','')}|{r.get('Flight','')}|{r.get('Tail','')}"
+        if key in st.session_state.di_override and st.session_state.di_override[key]:
+            return st.session_state.di_override[key]
+        return r.get("DI_Auto", "")
+    df["DI"] = df.apply(apply_di, axis=1)
+    def apply_st(r):
+        key = f"{r.get('Date','')}|{r.get('Flight','')}|{r.get('Tail','')}"
+        if key in st.session_state.status_override and st.session_state.status_override[key]:
+            return st.session_state.status_override[key]
+        return r.get("Status_Raw", "")
+    df["Status_Final"] = df.apply(apply_st, axis=1)
+    return df
+
+def di_breakdown(df):
+    # df = flown filtered, return dict Karachi..Other + Total + %
+    out = {}
+    total_flown = len(df)
+    miss = df[df["Status_Final"].astype(str).str.upper().str.contains("MISS|CANCEL|NO FLY|NOT FLOWN|DID NOT", na=False)]
+    for s in STATIONS + ["Other"]:
+        c = len(miss[miss["DI"] == s])
+        out[f"DI_{s}"] = c
+        out[f"DI_{s}_%"] = round(c / len(miss) * 100, 1) if len(miss) else 0.0
+    out["Flown"] = total_flown
+    out["Missing"] = len(miss)
+    out["Missing_%"] = round(len(miss) / total_flown * 100, 1) if total_flown else 0.0
+    return out, miss
+
+# ---------- SIDEBAR UPLOAD ----------
+st.sidebar.header("📤 Upload")
+f1 = st.sidebar.file_uploader("Flown File (Excel/CSV)", type=["xlsx", "xls", "csv"])
+f2 = st.sidebar.file_uploader("AIRFASE File (Excel/CSV)", type=["xlsx", "xls", "csv"])
+if st.sidebar.button("🔄 Process / Merge"):
+    if f1 is None or f2 is None:
+        st.sidebar.error("Dono files chahiye")
     else:
-        cb = pd.concat([st.session_state.flown_all, nf], ignore_index=True)
-        cb['Date'] = pd.to_datetime(cb['Date'], errors='coerce')
-        st.session_state.flown_all = cb.drop_duplicates(subset=['Date', 'Flt #', 'Dep', 'Arr', 'A/C'], keep='first')
-if airfase_file is not None:
-    na = pd.read_excel(airfase_file); na.columns = [str(c).strip() for c in na.columns]
-    if st.session_state.air_all is None: st.session_state.air_all = na
-    else: st.session_state.air_all = pd.concat([st.session_state.air_all, na], ignore_index=True)
-if st.session_state.flown_all is not None: st.success(f"Saved Flown: {len(st.session_state.flown_all)} flights")
-if st.session_state.air_all is not None: st.success(f"Saved Airfase: {len(st.session_state.air_all)} rows")
+        def read(f):
+            return pd.read_csv(f) if f.name.lower().endswith(".csv") else pd.read_excel(f)
+        try:
+            flown_raw, air_raw = read(f1), read(f2)
+            # Flown parse
+            dcol = find_col(flown_raw, ["date", "flightdate", "day"])
+            fcol = find_col(flown_raw, ["flight", "flightno", "flt"])
+            tcol = find_col(flown_raw, ["tail", "aircraft", "reg", "ac"])
+            scol = find_col(flown_raw, ["status", "remarks", "result", "flown"])
+            rcol = find_col(flown_raw, ["remarks", "remark", "comment", "delayreason", "delaycode"])
+            flown = pd.DataFrame({
+                "Date": norm_date(flown_raw[dcol]) if dcol else pd.NaT,
+                "Flight": norm_flight(flown_raw[fcol]) if fcol else "",
+                "Tail": norm_tail(flown_raw[tcol]) if tcol else "",
+                "Status_Raw": flown_raw[scol].astype(str) if scol else "",
+                "Remarks": flown_raw[rcol].astype(str) if rcol else "",
+            })
+            flown["DI_Auto"] = flown.apply(calc_di, axis=1)
+            flown = flown.dropna(subset=["Date"])
+            # AIRFASE parse
+            ad = find_col(air_raw, ["date", "flightdate"])
+            af = find_col(air_raw, ["flight", "flightno"])
+            at = find_col(air_raw, ["tail", "aircraft", "reg"])
+            air = pd.DataFrame({
+                "Date": norm_date(air_raw[ad]) if ad else pd.NaT,
+                "Flight": norm_flight(air_raw[af]) if af else "",
+                "Tail": norm_tail(air_raw[at]) if at else "",
+            }).dropna(subset=["Date"])
+            # Merge - keep old + new, drop duplicates
+            old_f = st.session_state.flown_all
+            old_a = st.session_state.air_all
+            flown_all = pd.concat([old_f, flown], ignore_index=True).drop_duplicates(subset=["Date", "Flight", "Tail"], keep="last") if not old_f.empty else flown
+            air_all = pd.concat([old_a, air], ignore_index=True).drop_duplicates(subset=["Date", "Flight", "Tail"], keep="last") if not old_a.empty else air
+            st.session_state.flown_all = flown_all
+            st.session_state.air_all = air_all
+            st.sidebar.success(f"Done! Flown: {len(flown_all)} | AIRFASE: {len(air_all)}")
+        except Exception as e:
+            st.sidebar.error(f"Error: {e}")
 
-if st.session_state.flown_all is not None and st.session_state.air_all is not None:
-    flown = st.session_state.flown_all.copy(); air = st.session_state.air_all.copy()
-    flown.columns = [str(c).strip() for c in flown.columns]; air.columns = [str(c).strip() for c in air.columns]
-    flown['Flt No.'] = flown['Flt #'].astype(str).str.extract(r'(\d+)')[0].astype(int)
-    flown['A/C'] = flown['A/C'].astype(str).str.strip().str.upper()
-    flown['Date'] = pd.to_datetime(flown['Date']).dt.normalize()
-    flown['plus1_dep'] = flown['Status'].astype(str).str.contains(r'\+1').astype(int)
-    flown['Date_actual'] = flown['Date'] + pd.to_timedelta(flown['plus1_dep'], unit='D')
-    flown['Match key'] = flown['Flt No.'].astype(str) + "|" + flown['A/C'] + "|" + flown['Date_actual'].dt.strftime('%Y%m%d')
-    flown['RowKey'] = flown['Date'].dt.strftime('%Y-%m-%d') + "|" + flown['Flt No.'].astype(str) + "|" + flown['A/C']
-    air['Flt No.'] = air['Flight Num.'].astype(str).str.extract(r'(\d+)')[0].astype(int)
-    air['Aircraft'] = air['Aircraft'].astype(str).str.strip().str.upper()
-    air['Pak1'] = pd.to_datetime(air['Departure Date'], errors='coerce', dayfirst=True).dt.normalize() if 'Departure Date' in air.columns else pd.NaT
-    gmt = air['Dep. Date'].apply(parse_airfase_date) if 'Dep. Date' in air.columns else pd.NaT
-    air['Pak2'] = pd.to_datetime(gmt, errors='coerce').dt.normalize()
-    air['Pak'] = air['Pak1'].fillna(air['Pak2'])
-    air['Key'] = air['Flt No.'].astype(str) + "|" + air['Aircraft'] + "|" + air['Pak'].dt.strftime('%Y%m%d')
-    air = air.dropna(subset=['Flt No.', 'Pak']).copy()
-    air_count = Counter(air['Key'].dropna().tolist())
-    flown = flown.sort_values(['Date', 'Flt No.']).reset_index(drop=True)
-    flown['Status (final)'] = "MISSING"
-    for i, r in flown.iterrows():
-        k_actual = r['Match key']
-        k_sched = str(int(r['Flt No.'])) + "|" + str(r['A/C']) + "|" + pd.to_datetime(r['Date']).strftime('%Y%m%d')
-        if air_count.get(k_actual, 0) > 0:
-            flown.loc[i, 'Status (final)'] = "Uploaded"; air_count[k_actual] -= 1
-        elif air_count.get(k_sched, 0) > 0:
-            flown.loc[i, 'Status (final)'] = "Uploaded"; air_count[k_sched] -= 1
-    # DI STATION AUTO + OVERRIDE
-    flown['Day key'] = flown['Date'].dt.strftime('%Y%m%d') + "|" + flown['A/C']
-    def to_td(v):
-        try: return pd.to_timedelta(str(v))
-        except: return pd.Timedelta(0)
-    flown['sort_time'] = flown['Date'] + flown['Est/Act'].apply(to_td)
-    idx = flown.groupby('Day key')['sort_time'].idxmax(); last = flown.loc[idx, ['Day key', 'Dep', 'Arr']].copy()
-    base = {'ISB', 'LHE', 'KHI', 'MUX', 'UET'}
-    last['DI'] = last.apply(lambda r: r['Arr'] if r['Arr'] in base else (r['Dep'] if r['Dep'] in base else 'Other'), axis=1)
-    flown['DI Station Auto'] = flown['Day key'].map(dict(zip(last['Day key'], last['DI'])))
-    mp = {'ISB': 'Islamabad', 'LHE': 'Lahore', 'KHI': 'Karachi', 'MUX': 'Multan', 'UET': 'Quetta'}
-    flown['DI Station Auto'] = flown['DI Station Auto'].map(mp).fillna(flown['DI Station Auto'])
-    flown['DI Station'] = flown['RowKey'].map(st.session_state.di_override).fillna(flown['DI Station Auto'])
-    flown['Week'] = flown['Date'] - pd.to_timedelta(flown['Date'].dt.weekday, unit='d')
-    flown['Month'] = flown['Date'].dt.to_period('M').dt.to_timestamp()
-    flown['Quarter'] = flown['Date'].dt.quarter
+if st.sidebar.button("🗑️ Sab Data Clear"):
+    st.session_state.flown_all = pd.DataFrame()
+    st.session_state.air_all = pd.DataFrame()
+    st.session_state.di_override = {}
+    st.session_state.status_override = {}
+    st.session_state.periods = []
+    st.rerun()
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(["Dashboard (8 Graphs)", "Report_Periods (DI + Check Auto)", "Missing_List (DI Edit)", "Aircraft - Date Range + Total", "DI Station - Date Range + %", "Missing by Date / by Tail", "Old Data - Delete / Edit"])
+flown = get_flown()
+air = st.session_state.air_all
 
-    with tab1:
-        y1, y2, y3 = st.columns(3)
-        from_d = y1.date_input("From", value=pd.to_datetime('2026-11-20').date(), key="dash_from")
-        to_d = y2.date_input("To", value=pd.to_datetime('2026-11-29').date(), key="dash_to")
-        target = y3.number_input("Target %", value=10.0, key="dash_target")
-        sel = flown[(flown['Date'] >= pd.to_datetime(from_d)) & (flown['Date'] <= pd.to_datetime(to_d))]
-        plen = (pd.to_datetime(to_d) - pd.to_datetime(from_d)).days + 1
-        prev = flown[(flown['Date'] >= pd.to_datetime(from_d) - pd.Timedelta(days=plen)) & (flown['Date'] < pd.to_datetime(from_d))]
-        total = len(sel); miss = (sel['Status (final)'] == 'MISSING').sum(); up = total - miss
-        rate = (miss / total * 100) if total else 0
-        p_total = len(prev); p_miss = (prev['Status (final)'] == 'MISSING').sum(); p_rate = (p_miss / p_total * 100) if p_total else 0
-        st.markdown("### Mail se Check")
-        chk1 = flown[(flown['Date'] >= '2026-11-20') & (flown['Date'] <= '2026-11-29')]
-        chk2 = flown[(flown['Date'] >= '2026-11-08') & (flown['Date'] <= '2026-11-19')]
-        m1 = (chk1['Status (final)'] == 'MISSING').sum(); m2 = (chk2['Status (final)'] == 'MISSING').sum()
-        cc1, cc2 = st.columns(2)
-        cc1.success(f"20-29 Nov: Flown {len(chk1)} (Mail: 306), Missing {m1} (Mail: 44) {'MATCH' if len(chk1)==306 and m1==44 else 'Farq hai'}")
-        cc2.success(f"8-19 Nov: Flown {len(chk2)} (Mail: 375), Missing {m2} (Mail: 66) {'MATCH' if len(chk2)==375 and m2==66 else 'Farq hai'}")
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Flights flown", total, f"{total-p_total:+} vs previous")
-        k2.metric("Uploaded to Airfase", up)
-        k3.metric("MISSING", miss, f"{miss-p_miss:+} vs previous")
-        k4.metric("Missing rate %", f"{rate:.1f}%", f"{rate-p_rate:+.1f} pp | Target {target}%")
-        if miss > 0:
-            di_c = sel[sel['Status (final)'] == 'MISSING']['DI Station'].value_counts()
-            ac_c = sel[sel['Status (final)'] == 'MISSING']['A/C'].value_counts()
-            st.info(f"Most affected DI station: {di_c.index[0]} - {di_c.iloc[0]} missing ({di_c.iloc[0]/miss*100:.0f}%)")
-            st.info(f"Most affected aircraft: {ac_c.index[0]} - {ac_c.iloc[0]} missing | next: {', '.join([f'{k} ({v})' for k, v in ac_c.iloc[1:3].items()])}")
-        weekly = flown.groupby('Week').agg(Flights=('Flt No.', 'count'), Missing=('Status (final)', lambda x: (x == 'MISSING').sum())).reset_index()
-        weekly['Rate'] = weekly['Missing'] / weekly['Flights'] * 100
-        weekly['Label'] = pd.to_datetime(weekly['Week']).dt.strftime('%d-%b')
-        monthly = flown.groupby('Month').agg(Flights=('Flt No.', 'count'), Missing=('Status (final)', lambda x: (x == 'MISSING').sum())).reset_index()
-        monthly['Rate'] = monthly['Missing'] / monthly['Flights'] * 100
-        monthly['Label'] = pd.to_datetime(monthly['Month']).dt.strftime('%b-%y')
-        quarterly = flown.groupby('Quarter').agg(Flights=('Flt No.', 'count'), Missing=('Status (final)', lambda x: (x == 'MISSING').sum())).reset_index()
-        quarterly['Rate'] = quarterly['Missing'] / quarterly['Flights'] * 100
-        quarterly['Label'] = 'Q' + quarterly['Quarter'].astype(str)
-        mean_rate = weekly['Rate'].mean(); sd_rate = weekly['Rate'].std(ddof=1) if len(weekly) > 1 else 0
-        rp_rows = []
-        for p in st.session_state.periods:
-            d = flown[(flown['Date'] >= p['From']) & (flown['Date'] <= p['To'])]
-            mm = (d['Status (final)'] == 'MISSING').sum()
-            rp_rows.append({'Period': p['Name'], 'Missing': mm, 'Rate': (mm/len(d)*100 if len(d) else 0)})
-        rp = pd.DataFrame(rp_rows)
-        st.subheader("1. Weekly Trend - Missing Flights & Missing Rate")
-        st.bar_chart(weekly.set_index('Label')['Missing']); st.line_chart(weekly.set_index('Label')['Rate'])
-        st.caption(f"Target = {target}% | Mean weekly rate = {mean_rate:.1f}%")
-        st.subheader("2. Weekly Missing Flights by DI Station")
-        piv = flown[flown['Status (final)'] == 'MISSING'].groupby(['Week', 'DI Station']).size().unstack(fill_value=0)
-        piv.index = pd.to_datetime(piv.index).strftime('%d-%b'); st.bar_chart(piv)
-        st.subheader("3. Monthly Missing Rate vs Target")
-        st.bar_chart(monthly.set_index('Label')['Rate']); st.caption(f"Target = {target}% | Avg + 1 SD = {mean_rate+sd_rate:.1f}%")
-        st.subheader("4. Quarterly Comparison - Missing Rate %")
-        st.bar_chart(quarterly.set_index('Label')['Rate'])
-        st.subheader("5. Missing Flights by DI Station (selected period)")
-        di_sel = sel[sel['Status (final)'] == 'MISSING']['DI Station'].value_counts(); st.bar_chart(di_sel)
-        st.subheader("6. Top Aircraft - Missing Flights (selected period)")
-        ac_sel = sel[sel['Status (final)'] == 'MISSING']['A/C'].value_counts().head(10); st.bar_chart(ac_sel)
-        st.subheader("7. Report Period Comparison - Missing Flights & Rate")
-        if len(rp) > 0:
-            st.bar_chart(rp.set_index('Period')['Missing']); st.line_chart(rp.set_index('Period')['Rate']); st.dataframe(rp, use_container_width=True)
-        st.subheader("8. Weekly Missing Rate with Alert Levels (Avg, +1 SD, +2 SD)")
-        alert_df = pd.DataFrame({'Label': weekly['Label'], 'Missing %': weekly['Rate'], 'Avg': mean_rate, 'Avg +1 SD': mean_rate+sd_rate, 'Avg +2 SD': mean_rate+2*sd_rate}).set_index('Label')
-        st.line_chart(alert_df); st.caption(f"Above +1 SD = WATCH, Above +2 SD = ALERT | Mean {mean_rate:.1f}% | SD {sd_rate:.1f}%")
-
-    with tab2:
-        st.header("Report_Periods - DI Station Auto + Check Auto")
-        st.caption("Period add karo, baqi sab auto: Flights, Missing, %, har DI station, Check.")
-        n1, n2, n3, n4 = st.columns(4)
-        pname = n1.text_input("Period Name", "30 Nov - 6 Dec 2026")
-        pfrom = n2.date_input("From", value=pd.to_datetime('2026-11-30').date(), key="rp_from")
-        pto = n3.date_input("To", value=pd.to_datetime('2026-12-06').date(), key="rp_to")
-        prep = n4.number_input("Reported in mail", value=0, key="rp_rep")
-        if st.button("Add Period"):
-            st.session_state.periods.append({'Name': pname, 'From': str(pfrom), 'To': str(pto), 'Reported': int(prep)}); st.rerun()
-        rows = []
-        for p in st.session_state.periods:
-            d = flown[(flown['Date'] >= p['From']) & (flown['Date'] <= p['To'])]
-            md = d[d['Status (final)'] == 'MISSING']
-            mm = len(md); tt = len(d)
-            cnt = md['DI Station'].value_counts()
-            row = {'Period': p['Name'], 'From': p['From'], 'To': p['To'], 'Flights': tt, 'Missing': mm, 'Missing %': round(mm/tt*100, 1) if tt else 0, 'Karachi': int(cnt.get('Karachi', 0)), 'Lahore': int(cnt.get('Lahore', 0)), 'Islamabad': int(cnt.get('Islamabad', 0)), 'Multan': int(cnt.get('Multan', 0)), 'Quetta': int(cnt.get('Quetta', 0)), 'Other': int(cnt.get('Other', 0)), 'Reported in mail': p.get('Reported', ''), 'Check': 'OK' if mm == p.get('Reported', -1) else 'Diff'}
-            rows.append(row)
-        st.dataframe(pd.DataFrame(rows), use_container_width=True)
-
-    with tab3:
-        st.header("Missing_List - DI Station Yahan Se Edit Karo")
-        st.caption("DI Station wali column me khud likh kar theek karo, wo Report_Periods aur saare graphs me auto update ho jayega.")
-        miss_all = flown[flown['Status (final)'] == 'MISSING'].copy()
-        f1, f2 = st.columns(2)
-        mf = f1.date_input("From", value=pd.to_datetime('2026-11-20').date(), key="miss_from")
-        mt = f2.date_input("To", value=pd.to_datetime('2026-11-29').date(), key="miss_to")
-        miss_show = miss_all[(miss_all['Date'] >= pd.to_datetime(mf)) & (miss_all['Date'] <= pd.to_datetime(mt))].copy()
-        edit_df = miss_show[['RowKey', 'Date', 'Flt No.', 'Dep', 'Arr', 'A/C', 'DI Station']].copy()
-        edit_df['Date'] = edit_df['Date'].dt.strftime('%Y-%m-%d')
-        edited = st.data_editor(edit_df, use_container_width=True, num_rows="dynamic", key="di_editor")
-        if st.button("DI Changes Save Karo"):
-            for _, r in edited.iterrows():
-                st.session_state.di_override[str(r['RowKey'])] = str(r['DI Station'])
-            st.success("DI save ho gaya!"); st.rerun()
-        st.subheader("STATION-WISE / DETAIL / AIRCRAFT-WISE - Isi Range Ka")
-        if len(miss_show) > 0:
-            srows = []
-            for i, (stn, grp) in enumerate(miss_show.groupby('DI Station'), 1):
-                ac_str = ", ".join([f"{a} ({len(g)})" for a, g in grp.groupby('A/C')])
-                srows.append({'Sr': i, 'DI Station': stn, 'Missing': len(grp), '%': f"{len(grp)/len(miss_show)*100:.0f}%", 'Aircraft': ac_str})
-            st.dataframe(pd.DataFrame(srows), use_container_width=True)
-            det = []
-            for (d, ac, di), grp in miss_show.groupby(['Date', 'A/C', 'DI Station']):
-                fls = ", ".join(sorted([str(int(x)) for x in grp['Flt No.']], key=lambda x: int(x)))
-                det.append({'DATE': pd.to_datetime(d).strftime('%d. %b. %y'), 'FLIGHT NO.': fls, 'NUMBER': len(grp), 'AIRCRAFT': ac, 'DI STATION': di})
-            st.dataframe(pd.DataFrame(det).sort_values('DATE'), use_container_width=True)
-            st.download_button("Missing CSV", miss_show.to_csv(index=False), "missing.csv")
-
-    with tab4:
-        st.header("Missing Flight by Aircraft - Date Range Select Karo, Side Me Total Auto")
-        a1, a2 = st.columns(2)
-        af = a1.date_input("From", value=pd.to_datetime('2026-11-20').date(), key="ac_from")
-        at = a2.date_input("To", value=pd.to_datetime('2026-11-29').date(), key="ac_to")
-        ad = flown[(flown['Date'] >= pd.to_datetime(af)) & (flown['Date'] <= pd.to_datetime(at)) & (flown['Status (final)'] == 'MISSING')]
-        ac_table = ad.groupby('A/C').agg(Missing=('Flt No.', 'count')).reset_index().sort_values('Missing', ascending=False)
-        ac_table['% of Missing'] = (ac_table['Missing'] / len(ad) * 100).round(1) if len(ad) else 0
-        ac_table['Dates'] = ad.groupby('A/C')['Date'].apply(lambda x: ", ".join(sorted([pd.to_datetime(d).strftime('%d-%b') for d in x.unique()]))).values if len(ad) else []
-        left, right = st.columns([2, 1])
-        with left: st.dataframe(ac_table, use_container_width=True); st.bar_chart(ac_table.set_index('A/C')['Missing'])
-        with right:
-            st.subheader("SIDE TOTAL - Is Range Ka")
-            st.metric("Total Missing (range)", len(ad))
-            st.metric("Total Flown (range)", len(flown[(flown['Date'] >= pd.to_datetime(af)) & (flown['Date'] <= pd.to_datetime(at))]))
-            st.metric("Missing %", f"{len(ad)/len(flown[(flown['Date'] >= pd.to_datetime(af)) & (flown['Date'] <= pd.to_datetime(at))])*100:.1f}%" if len(flown[(flown['Date'] >= pd.to_datetime(af)) & (flown['Date'] <= pd.to_datetime(at))]) else "0%")
-            st.write("Top Tail:"); st.write(ac_table.head(5).to_string(index=False) if len(ac_table) else "Koi missing nahi")
-
-    with tab5:
-        st.header("DI Station - Date Range Select Karo, % Auto")
-        s1, s2 = st.columns(2)
-        sf = s1.date_input("From", value=pd.to_datetime('2026-11-20').date(), key="st_from")
-        stt = s2.date_input("To", value=pd.to_datetime('2026-11-29').date(), key="st_to")
-        sd = flown[(flown['Date'] >= pd.to_datetime(sf)) & (flown['Date'] <= pd.to_datetime(stt)) & (flown['Status (final)'] == 'MISSING')]
-        stations = ['Karachi', 'Lahore', 'Islamabad', 'Multan', 'Quetta', 'Other']
-        srows = []
-        for s in stations:
-            c = (sd['DI Station'] == s).sum()
-            srows.append({'DI Station': s, 'Missing Flights': int(c), '% of Missing': round(c/len(sd)*100, 1) if len(sd) else 0, 'Aircraft': ", ".join(sorted(sd[sd['DI Station'] == s]['A/C'].unique()))})
-        srows.append({'DI Station': 'TOTAL', 'Missing Flights': int(len(sd)), '% of Missing': 100.0 if len(sd) else 0, 'Aircraft': ''})
-        st.dataframe(pd.DataFrame(srows), use_container_width=True)
-        st.bar_chart(sd['DI Station'].value_counts())
-        st.subheader("Last 8 Weeks Heat-map (Darker = Zyada Missing)")
-        hp = flown[flown['Status (final)'] == 'MISSING'].groupby(['Week', 'DI Station']).size().unstack(fill_value=0)
-        hp.index = pd.to_datetime(hp.index).strftime('%d-%b')
-        st.dataframe(hp.style.background_gradient(cmap='Reds'), use_container_width=True)
-
-    with tab6:
-        st.header("Missing Flight by Date + Missing Flight by Tail No.")
-        d1, d2 = st.columns(2)
-        df_ = d1.date_input("From", value=pd.to_datetime('2026-11-20').date(), key="bd_from")
-        dt_ = d2.date_input("To", value=pd.to_datetime('2026-11-29').date(), key="bd_to")
-        bd = flown[(flown['Date'] >= pd.to_datetime(df_)) & (flown['Date'] <= pd.to_datetime(dt_)) & (flown['Status (final)'] == 'MISSING')]
-        st.subheader("Missing Flight by DATE")
-        by_date = bd.groupby('Date').agg(Flown=('Flt No.', 'count')).reset_index()
-        by_date['Date'] = pd.to_datetime(by_date['Date']).dt.strftime('%d. %b. %y')
-        by_date = by_date.rename(columns={'Flown': 'Missing Flights'})
-        total_missing = len(bd)
-        by_date['%'] = (by_date['Missing Flights'] / total_missing * 100).round(1) if total_missing else 0
-        st.dataframe(by_date, use_container_width=True); st.bar_chart(bd.groupby('Date').size())
-        st.subheader("Missing Flight by TAIL NO. (Aircraft)")
-        by_tail = bd.groupby('A/C').agg(Missing=('Flt No.', 'count')).reset_index().sort_values('Missing', ascending=False)
-        by_tail['%'] = (by_tail['Missing'] / total_missing * 100).round(1) if total_missing else 0
-        by_tail['Dates'] = bd.groupby('A/C')['Date'].apply(lambda x: ", ".join(sorted([pd.to_datetime(d).strftime('%d-%b') for d in x.unique()]))).values if len(bd) else []
-        by_tail['DI Stations'] = bd.groupby('A/C')['DI Station'].apply(lambda x: ", ".join(sorted(x.unique()))).values if len(bd) else []
-        st.dataframe(by_tail, use_container_width=True); st.bar_chart(by_tail.set_index('A/C')['Missing'])
-        st.metric("Total Missing (Is Range Me)", total_missing)
-
-    with tab7:
-        st.header("Old Data - Select Karke Delete / Edit Karo")
-        st.caption("Jo data upload kar diya, usko yahan se date range select karke delete ya edit kar sakte ho.")
-        o1, o2 = st.columns(2)
-        od_from = o1.date_input("Delete From", value=pd.to_datetime('2026-11-01').date(), key="old_from")
-        od_to = o2.date_input("Delete To", value=pd.to_datetime('2026-11-30').date(), key="old_to")
-        f_in = flown[(flown['Date'] >= pd.to_datetime(od_from)) & (flown['Date'] <= pd.to_datetime(od_to))]
-        st.write(f"Is range me Flown: {len(f_in)} flights | Missing: {(f_in['Status (final)'] == 'MISSING').sum()}")
-        st.dataframe(f_in[['Date', 'Flt No.', 'Dep', 'Arr', 'A/C', 'DI Station', 'Status (final)']], use_container_width=True)
-        if st.button("Is Range Ka Flown Data DELETE Karo"):
-            keep = st.session_state.flown_all[~((pd.to_datetime(st.session_state.flown_all['Date']) >= pd.to_datetime(od_from)) & (pd.to_datetime(st.session_state.flown_all['Date']) <= pd.to_datetime(od_to)))]
-            st.session_state.flown_all = keep; st.success("Delete ho gaya!"); st.rerun()
-        if st.button("SARA Flown + Airfase Data Clear Karo"):
-            st.session_state.flown_all = None; st.session_state.air_all = None; st.session_state.di_override = {}; st.rerun()
+# ---------- MISSING CALC ----------
+if not flown.empty and not air.empty:
+    flown["Key"] = flown["Date"].astype(str) + "|" + flown["Flight"] + "|" + flown["Tail"]
+    air["Key"] = air["Date"].astype(str) + "|" + air["Flight"] + "|" + air["Tail"]
+    air_keys = set(air["Key"])
+    flown["In_AIRFASE"] = flown["Key"].isin(air_keys)
+    flown["Missing"] = ~flown["In_AIRFASE"]
 else:
-    st.info("Upar dono files upload karo.")
+    if not flown.empty:
+        flown["In_AIRFASE"] = False
+        flown["Missing"] = True
+
+if flown.empty:
+    st.info("👆 Sidebar se Flown + AIRFASE files upload karke Process dabao.")
+    st.stop()
+
+# Global date range
+min_d, max_d = flown["Date"].min().date(), flown["Date"].max().date()
+st.sidebar.markdown("---")
+st.sidebar.write(f"Data: {min_d} se {max_d} | Total Flown: {len(flown)}")
+
+# ---------- TABS ----------
+tabs = st.tabs(["📊 Dashboard", "📅 Report Periods", "❌ Missing List (DI Override)", "✈️ Missing by Aircraft", "📍 DI Station", "📆 Missing by Date", "🔢 Missing by Tail"])
+
+# ===== 1 DASHBOARD =====
+with tabs[0]:
+    st.subheader("Summary - Date Range Select Karo")
+    c1, c2 = st.columns(2)
+    sd = c1.date_input("From", min_d, min_value=min_d, max_value=max_d, key="dash_from")
+    ed = c2.date_input("To", max_d, min_value=min_d, max_value=max_d, key="dash_to")
+    f = flown[(flown["Date"].dt.date >= sd) & (flown["Date"].dt.date <= ed)]
+    br, miss_df = di_breakdown(f)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Flown", br["Flown"])
+    k2.metric("Missing", br["Missing"])
+    k3.metric("Missing %", f"{br['Missing_%']}%")
+    k4.metric("In AIRFASE", int(f["In_AIRFASE"].sum()) if "In_AIRFASE" in f else 0)
+    st.write("**DI Station Breakdown (Missing Only)**")
+    st.dataframe(pd.DataFrame([{
+        "Station": s, "Missing": br[f"DI_{s}"], "% of Missing": br[f"DI_{s}_%"]
+    } for s in STATIONS + ["Other"]]), use_container_width=True)
+    # 8 Graphs - Streamlit native, NO matplotlib
+    st.write("### 📈 Graphs")
+    daily = f.groupby(f["Date"].dt.date).agg(Flown=("Flight", "count"), Missing=("Missing", "sum")).reset_index().rename(columns={"Date": "Day"})
+    st.write("1. Daily Flown vs Missing")
+    st.bar_chart(daily.set_index("Day"))
+    st.write("2. Missing % Trend (Daily)")
+    daily["Missing_%"] = (daily["Missing"] / daily["Flown"] * 100).round(1)
+    st.line_chart(daily.set_index("Day")[["Missing_%"]])
+    st.write("3. Missing by DI Station")
+    di_c = miss_df.groupby("DI").size() if not miss_df.empty else pd.Series(dtype=int)
+    st.bar_chart(di_c)
+    st.write("4. Missing by Aircraft (Top 15)")
+    ac = miss_df.groupby("Tail").size().sort_values(ascending=False).head(15) if not miss_df.empty else pd.Series(dtype=int)
+    st.bar_chart(ac)
+    st.write("5. Missing by Flight No (Top 15)")
+    fl = miss_df.groupby("Flight").size().sort_values(ascending=False).head(15) if not miss_df.empty else pd.Series(dtype=int)
+    st.bar_chart(fl)
+    st.write("6. Missing by Weekday")
+    wd = miss_df.groupby(miss_df["Date"].dt.day_name()).size() if not miss_df.empty else pd.Series(dtype=int)
+    st.bar_chart(wd)
+    st.write("7. Flown vs Missing - Stacked Daily")
+    st.area_chart(daily.set_index("Day")[["Flown", "Missing"]])
+    st.write("8. DI Station % Share")
+    st.bar_chart(pd.DataFrame({"%": [br[f"DI_{s}_%"] for s in STATIONS + ["Other"]]}, index=STATIONS + ["Other"]))
+
+# ===== 2 REPORT PERIODS =====
+with tabs[1]:
+    st.subheader("📅 Report Periods - DI Station Auto + Check Auto")
+    st.write("Naya period add karo. DI auto flown data se aayega. Check = Reported Missing vs Auto Missing ka farq.")
+    with st.form("add_period"):
+        p1, p2, p3, p4 = st.columns(4)
+        pname = p1.text_input("Period Name", value=f"Period {len(st.session_state.periods)+1}")
+        pfrom = p2.date_input("From", min_d)
+        pto = p3.date_input("To", max_d)
+        rep_miss = p4.number_input("Reported Missing (manual)", min_value=0, value=0)
+        rep_flown = st.number_input("Reported Flown (manual, optional)", min_value=0, value=0)
+        if st.form_submit_button("➕ Add Period"):
+            st.session_state.periods.append({"Name": pname, "From": str(pfrom), "To": str(pto), "Reported_Missing": int(rep_miss), "Reported_Flown": int(rep_flown)})
+            st.rerun()
+    if st.session_state.periods:
+        rows = []
+        for i, p in enumerate(st.session_state.periods):
+            pf = flown[(flown["Date"].dt.date >= pd.to_datetime(p["From"]).date()) & (flown["Date"].dt.date <= pd.to_datetime(p["To"]).date())]
+            br, _ = di_breakdown(pf)
+            auto_miss = br["Missing"]
+            auto_flown = br["Flown"]
+            check_miss = int(p["Reported_Missing"]) - auto_miss if p["Reported_Missing"] else 0
+            check_flown = int(p["Reported_Flown"]) - auto_flown if p["Reported_Flown"] else 0
+            r = {"#": i+1, "Period": p["Name"], "From": p["From"], "To": p["To"],
+                 "Auto Flown": auto_flown, "Reported Flown": p["Reported_Flown"], "Check Flown (Rep-Auto)": check_flown,
+                 "Auto Missing": auto_miss, "Reported Missing": p["Reported_Missing"], "Check Missing (Rep-Auto)": check_miss,
+                 "Auto Missing %": br["Missing_%"]}
+            for s in STATIONS + ["Other"]:
+                r[f"DI {s}"] = br[f"DI_{s}"]
+                r[f"DI {s} %"] = br[f"DI_{s}_%"]
+            rows.append(r)
+        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        if st.button("🗑️ Last Period Delete"):
+            st.session_state.periods.pop()
+            st.rerun()
+    else:
+        st.info("Abhi koi period nahi. Upar se add karo.")
+
+# ===== 3 MISSING LIST + DI OVERRIDE =====
+with tabs[2]:
+    st.subheader("❌ Missing List - DI Override Editable")
+    st.write("DI column ko yahin edit karo. Auto DI galat ho to yahan se Karachi / Lahore / Islamabad / Multan / Quetta / Other select karo. Save dabate hi sab sheets me update ho jayega.")
+    miss_only = flown[flown["Missing"] == True].copy() if "Missing" in flown else flown.copy()
+    # Filters
+    fc1, fc2, fc3 = st.columns(3)
+    f_from = fc1.date_input("From", min_d, key="miss_from")
+    f_to = fc2.date_input("To", max_d, key="miss_to")
+    f_di = fc3.multiselect("DI Filter", STATIONS + ["Other"], default=STATIONS + ["Other"])
+    mf = miss_only[(miss_only["Date"].dt.date >= f_from) & (miss_only["Date"].dt.date <= f_to) & (miss_only["DI"].isin(f_di))]
+    mf_show = mf[["Date", "Flight", "Tail", "Status_Raw", "Remarks", "DI"]].copy()
+    mf_show["Date"] = mf_show["Date"].dt.date
+    mf_show = mf_show.rename(columns={"Status_Raw": "Status"})
+    edited = st.data_editor(mf_show, use_container_width=True, num_rows="dynamic",
+        column_config={"DI": st.column_config.SelectboxColumn("DI (Editable)", options=STATIONS + ["Other"], required=True)},
+        key="di_editor")
+    if st.button("💾 Save DI Overrides"):
+        for _, r in edited.iterrows():
+            key = f"{r['Date']}|{r['Flight']}|{r['Tail']}"
+            # Date object ko string me convert - get_flown me Date Timestamp hota hai, is liye dono format try
+            st.session_state.di_override[key] = r["DI"]
+            # Timestamp format bhi save karo taake match ho jaye
+            try:
+                ts = pd.to_datetime(r["Date"]).strftime("%Y-%m-%d %H:%M:%S")
+                st.session_state.di_override[f"{ts}|{r['Flight']}|{r['Tail']}"] = r["DI"]
+            except Exception:
+                pass
+        st.success("DI Overrides Saved! Dashboard / Periods / Station sab update ho gaya.")
+        st.rerun()
+    st.write(f"Total Missing (filter me): **{len(mf)}**")
+    st.download_button("⬇️ Missing CSV Download", mf_show.to_csv(index=False), "missing.csv")
+
+# ===== 4 MISSING BY AIRCRAFT =====
+with tabs[3]:
+    st.subheader("✈️ Missing Flight by Aircraft - Date Selection + Side Total")
+    a1, a2 = st.columns(2)
+    a_from = a1.date_input("From", min_d, key="ac_from")
+    a_to = a2.date_input("To", max_d, key="ac_to")
+    af = flown[(flown["Date"].dt.date >= a_from) & (flown["Date"].dt.date <= a_to)]
+    miss_a = af[af["Missing"] == True] if "Missing" in af else pd.DataFrame()
+    tbl = af.groupby("Tail").agg(Flown=("Flight", "count"), Missing=("Missing", "sum")).reset_index() if not af.empty else pd.DataFrame(columns=["Tail", "Flown", "Missing"])
+    if not tbl.empty:
+        tbl["Missing_%"] = (tbl["Missing"] / tbl["Flown"] * 100).round(1)
+        tbl = tbl.sort_values("Missing", ascending=False)
+        # Side Total
+        col_t, col_side = st.columns([3, 1])
+        col_t.dataframe(tbl, use_container_width=True)
+        with col_side:
+            st.write("**Side Total**")
+            st.metric("Total Flown", int(tbl["Flown"].sum()))
+            st.metric("Total Missing", int(tbl["Missing"].sum()))
+            st.metric("Overall Missing %", f"{round(tbl['Missing'].sum()/tbl['Flown'].sum()*100,1) if tbl['Flown'].sum() else 0}%")
+            st.write("**DI Wise (is range me)**")
+            st.dataframe(miss_a.groupby("DI").size().reset_index(name="Missing") if not miss_a.empty else pd.DataFrame(), use_container_width=True)
+        st.bar_chart(tbl.set_index("Tail")["Missing"])
+
+# ===== 5 DI STATION =====
+with tabs[4]:
+    st.subheader("📍 DI Station - Range Selection + Auto %")
+    s1, s2 = st.columns(2)
+    s_from = s1.date_input("From", min_d, key="st_from")
+    s_to = s2.date_input("To", max_d, key="st_to")
+    sf = flown[(flown["Date"].dt.date >= s_from) & (flown["Date"].dt.date <= s_to)]
+    br, miss_s = di_breakdown(sf)
+    st.write(f"Range: {s_from} to {s_to} | Flown: {br['Flown']} | Missing: {br['Missing']} | Missing %: {br['Missing_%']}%")
+    di_df = pd.DataFrame([{"Station": s, "Missing": br[f"DI_{s}"], "% of Missing": br[f"DI_{s}_%"], "% of Flown": round(br[f"DI_{s}"]/br["Flown"]*100, 1) if br["Flown"] else 0} for s in STATIONS + ["Other"]])
+    st.dataframe(di_df, use_container_width=True)
+    st.bar_chart(di_df.set_index("Station")["Missing"])
+    st.write("**Daily DI Trend**")
+    if not miss_s.empty:
+        daily_di = miss_s.groupby([miss_s["Date"].dt.date, "DI"]).size().unstack(fill_value=0)
+        st.bar_chart(daily_di)
+    st.write("**Is Range ki Missing Detail**")
+    st.dataframe(miss_s[["Date", "Flight", "Tail", "DI", "Status_Raw"]], use_container_width=True)
+
+# ===== 6 MISSING BY DATE =====
+with tabs[5]:
+    st.subheader("📆 Missing Flight by Date - Date Range Select")
+    d1, d2 = st.columns(2)
+    d_from = d1.date_input("From", min_d, key="dt_from")
+    d_to = d2.date_input("To", max_d, key="dt_to")
+    df2 = flown[(flown["Date"].dt.date >= d_from) & (flown["Date"].dt.date <= d_to)]
+    bydate = df2.groupby(df2["Date"].dt.date).agg(Flown=("Flight", "count"), Missing=("Missing", "sum")).reset_index().rename(columns={"Date": "Date"})
+    bydate["Missing_%"] = (bydate["Missing"] / bydate["Flown"] * 100).round(1)
+    st.dataframe(bydate, use_container_width=True)
+    st.bar_chart(bydate.set_index("Date")[["Flown", "Missing"]])
+    st.metric("Total Missing (is range)", int(bydate["Missing"].sum()))
+
+# ===== 7 MISSING BY TAIL - NO DATE RANGE =====
+with tabs[6]:
+    st.subheader("🔢 Missing Flight by Tail - No Date Range (Poora Data)")
+    st.write("Is sheet me date filter NAHI hai. Poore data ka tail-wise total hai.")
+    miss_all = flown[flown["Missing"] == True] if "Missing" in flown else pd.DataFrame()
+    bytail = flown.groupby("Tail").agg(Flown=("Flight", "count"), Missing=("Missing", "sum")).reset_index().sort_values("Missing", ascending=False)
+    bytail["Missing_%"] = (bytail["Missing"] / bytail["Flown"] * 100).round(1)
+    # DI breakdown per tail
+    if not miss_all.empty:
+        di_pivot = miss_all.groupby(["Tail", "DI"]).size().unstack(fill_value=0)
+        for s in STATIONS + ["Other"]:
+            if s not in di_pivot.columns:
+                di_pivot[s] = 0
+        bytail = bytail.merge(di_pivot[STATIONS + ["Other"]].reset_index(), on="Tail", how="left").fillna(0)
+    st.dataframe(bytail, use_container_width=True)
+    st.bar_chart(bytail.set_index("Tail")["Missing"])
+    st.metric("Total Missing (All Data)", int(bytail["Missing"].sum()))
